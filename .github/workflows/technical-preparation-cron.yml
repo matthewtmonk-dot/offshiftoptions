@@ -58,7 +58,10 @@ jobs:
             echo "Technical preparation cycle ${cycle}"
             # Keep curl's HTTP failure exit code, but collect its bounded, redacted response
             # before returning nonzero. Never print request headers or environment values.
-            set +e
+            # Capture the exit code with `||` rather than toggling `set +e` / `set -e` here:
+            # re-enabling errexit inside this function is what used to kill the job on the
+            # first failure, before the retry loop could look at it.
+            curl_exit=0
             http_status="$(curl --fail-with-body --silent --show-error \
               --connect-timeout "${CONNECT_TIMEOUT_SECONDS}" \
               --max-time "${TOTAL_TIMEOUT_SECONDS}" \
@@ -66,9 +69,7 @@ jobs:
               -H "Authorization: Bearer ${CRON_SECRET}" \
               -o "${response_file}" \
               -w "%{http_code}" \
-              "${ENDPOINT}" 2>/dev/null)"
-            curl_exit=$?
-            set -e
+              "${ENDPOINT}" 2>/dev/null)" || curl_exit=$?
 
             LAST_HTTP_STATUS="${http_status:-000}"
             echo "HTTP_STATUS=${http_status:-000}"
@@ -160,10 +161,10 @@ jobs:
             local attempt=1
             local rc
             while true; do
-              set +e
-              run_cycle "${cycle}"
-              rc=$?
-              set -e
+              # `|| rc=$?` keeps errexit from ending the job when run_cycle returns nonzero,
+              # whatever run_cycle does to the shell options internally.
+              rc=0
+              run_cycle "${cycle}" || rc=$?
               if [ "${rc}" -eq 0 ]; then
                 return 0
               fi
