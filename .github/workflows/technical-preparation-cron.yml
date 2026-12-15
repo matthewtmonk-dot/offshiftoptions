@@ -58,7 +58,10 @@ jobs:
             echo "Technical preparation cycle ${cycle}"
             # Keep curl's HTTP failure exit code, but collect its bounded, redacted response
             # before returning nonzero. Never print request headers or environment values.
-            set +e
+            # Capture the exit code with `||` rather than toggling `set +e` / `set -e` here:
+            # re-enabling errexit inside this function is what used to kill the job on the
+            # first failure, before the retry loop could look at it.
+            curl_exit=0
             http_status="$(curl --fail-with-body --silent --show-error \
               --connect-timeout "${CONNECT_TIMEOUT_SECONDS}" \
               --max-time "${TOTAL_TIMEOUT_SECONDS}" \
@@ -66,9 +69,7 @@ jobs:
               -H "Authorization: Bearer ${CRON_SECRET}" \
               -o "${response_file}" \
               -w "%{http_code}" \
-              "${ENDPOINT}" 2>/dev/null)"
-            curl_exit=$?
-            set -e
+              "${ENDPOINT}" 2>/dev/null)" || curl_exit=$?
 
             LAST_HTTP_STATUS="${http_status:-000}"
             echo "HTTP_STATUS=${http_status:-000}"
@@ -144,13 +145,16 @@ jobs:
           # The Hostinger app restarts itself every so often (SIGTERM, then a cold start), and a request that
           # lands in that gap times out (curl exit 28) or gets a proxy 502/503/504. That is a transient blip, not
           # an outage - the next scheduled run is minutes away - yet each one used to fail the run and send a
-          # "workflow failed" email. Retry only those transient errors (never a 401, 4xx or an application
+          # "workflow failed" email. Retry only those transient errors (never a 401 or an application
           # error), a few times with a pause; a sustained outage still fails the run after the last attempt.
+          # A 403 is retried too: this route itself only ever answers 200, 401 or 500 (a wrong or missing
+          # secret is a 401), so a 403 can only come from the hosting edge in front of the app. Those came
+          # back in under a second with an HTML block page and the next scheduled run was fine.
           is_transient() {
             local rc="$1" status="$2"
             case "${rc}" in
               6|7|28|35|52|56) return 0 ;;
-              22) case "${status}" in 502|503|504) return 0 ;; esac ;;
+              22) case "${status}" in 403|502|503|504) return 0 ;; esac ;;
             esac
             return 1
           }
@@ -160,10 +164,10 @@ jobs:
             local attempt=1
             local rc
             while true; do
-              set +e
-              run_cycle "${cycle}"
-              rc=$?
-              set -e
+              # `|| rc=$?` keeps errexit from ending the job when run_cycle returns nonzero,
+              # whatever run_cycle does to the shell options internally.
+              rc=0
+              run_cycle "${cycle}" || rc=$?
               if [ "${rc}" -eq 0 ]; then
                 return 0
               fi
